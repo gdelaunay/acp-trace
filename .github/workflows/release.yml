@@ -1,0 +1,90 @@
+name: Release
+
+# Binaries attached to the tag release, on both forges: this file lives in
+# .github/workflows — GitHub reads it natively, Forgejo falls back to it.
+# The tag reaches GitHub through the push mirror.
+#
+# Runners:
+#   GitHub  : hosted (ubuntu-latest, windows-latest).
+#   Forgejo : self-hosted — the same labels route to the Linux and Windows
+#             machines.
+#
+# No macOS: no runner on Forgejo, and the workflow stays common to both forges.
+# No third-party Rust toolchain action: rustup is preinstalled on the runners,
+# installed on the fly otherwise (bare Docker container).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup component add clippy rustfmt
+      - name: Gate — tag == Cargo.toml version
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$ver" != "$cargo_ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME ≠ Cargo.toml ($cargo_ver) — bump the version before tagging."
+            exit 1
+          fi
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add ${{ matrix.target }}
+      - name: Zip (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v zip >/dev/null 2>&1; then
+            SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+            $SUDO apt-get update && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y zip
+          fi
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package and attach
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release.mjs --target ${{ matrix.target }}
