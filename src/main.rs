@@ -33,16 +33,21 @@ fn main() {
         }
     };
 
-    let exporter = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .ok()
-        .filter(|e| !e.is_empty())
-        .and_then(|endpoint| {
-            otlp::Target::parse(&endpoint)
-                .map(otlp::Exporter::start)
-                .map_err(|e| eprintln!("acp-trace: OTLP disabled, {e}"))
-                .ok()
-        });
-    let mut jsonl = Jsonl::new(trace_dir());
+        .filter(|e| !e.is_empty());
+    let exporter = endpoint.as_deref().and_then(|endpoint| {
+        otlp::Target::parse(endpoint)
+            .map(otlp::Exporter::start)
+            .map_err(|e| eprintln!("acp-trace: OTLP disabled, {e}"))
+            .ok()
+    });
+    let dir = trace_dir();
+    let otlp = (exporter.as_ref().and(endpoint.as_deref()))
+        .map(|endpoint| format!(", and OTLP to {endpoint}"))
+        .unwrap_or_default();
+    eprintln!("acp-trace: spans to {}{otlp}", dir.display());
+    let mut jsonl = Jsonl::new(dir);
 
     // Readers never wait on the tracer (§8.5): the channel is unbounded.
     let (events, received) = channel();
