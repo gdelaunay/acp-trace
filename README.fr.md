@@ -24,7 +24,7 @@ L'extension lit les fins de tour v1 et v2 (réponse à `session/prompt`, `state_
 | Variable | Défaut | Effet |
 |---|---|---|
 | `ACP_TRACE_DIR` | `~/.acp-trace` | Où vont les fichiers JSONL : un par connexion, un span par ligne |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | non définie | Exporte aussi vers cet endpoint OTLP/HTTP (`http://` seulement), sur `<endpoint>/v1/traces` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | non définie | Exporte aussi vers cet endpoint OTLP/HTTP (`http://` seulement, sans adresse IPv6 littérale), sur `<endpoint>/v1/traces` |
 
 L'export tourne en arrière-plan avec une file bornée : un collector absent ou lent perd des spans, sans jamais ralentir le flux.
 

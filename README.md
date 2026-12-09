@@ -24,7 +24,7 @@ The extension reads both ACP v1 and v2 turn ends (`session/prompt` response, `st
 | Variable | Default | Effect |
 |---|---|---|
 | `ACP_TRACE_DIR` | `~/.acp-trace` | Where JSONL files go: one per connection, one span per line |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Also exports to this OTLP/HTTP endpoint (`http://` only), at `<endpoint>/v1/traces` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Also exports to this OTLP/HTTP endpoint (`http://` only, no IPv6 literal), at `<endpoint>/v1/traces` |
 
 The export runs in the background with a bounded queue: an absent or slow collector loses spans, never slows the flow.
 

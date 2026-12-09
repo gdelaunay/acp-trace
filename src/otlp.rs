@@ -3,8 +3,9 @@
 // a slow or absent collector loses spans, never stalls the reading of the flow.
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, channel, sync_channel};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,10 +15,13 @@ use crate::span::Span;
 const QUEUE: usize = 4096;
 const BATCH: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the exit waits for what is still queued.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Exporter {
     queue: SyncSender<Span>,
-    worker: JoinHandle<()>,
+    done: Receiver<()>,
+    dropped: AtomicUsize,
 }
 
 /// Where to POST: host, port, path.
@@ -63,20 +67,34 @@ impl Target {
 impl Exporter {
     pub fn start(target: Target) -> Exporter {
         let (queue, spans) = sync_channel(QUEUE);
-        let worker = thread::spawn(move || run(&target, &spans));
-        Exporter { queue, worker }
+        let (finished, done) = channel();
+        thread::spawn(move || {
+            run(&target, &spans);
+            let _ = finished.send(());
+        });
+        Exporter {
+            queue,
+            done,
+            dropped: AtomicUsize::new(0),
+        }
     }
 
     pub fn send(&self, span: Span) {
         if let Err(TrySendError::Full(_)) = self.queue.try_send(span) {
-            eprintln!("acp-trace: OTLP queue full, span dropped");
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Exports what is queued, then stops.
+    /// Exports what is queued, for `CLOSE_TIMEOUT` at most.
     pub fn close(self) {
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
+            eprintln!("acp-trace: OTLP queue full, {dropped} spans dropped");
+        }
         drop(self.queue);
-        let _ = self.worker.join();
+        if self.done.recv_timeout(CLOSE_TIMEOUT).is_err() {
+            eprintln!("acp-trace: OTLP export still pending at exit, abandoned");
+        }
     }
 }
 
@@ -120,12 +138,7 @@ pub fn body(spans: &[Span]) -> Value {
 
 fn post(target: &Target, body: &Value) -> Result<(), String> {
     let body = body.to_string();
-    let address = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("no address")?;
-    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| e.to_string())?;
+    let mut stream = connect(target)?;
     stream
         .set_read_timeout(Some(TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -151,6 +164,22 @@ fn post(target: &Target, body: &Value) -> Result<(), String> {
     } else {
         Err(format!("HTTP {code}"))
     }
+}
+
+/// Each resolved address in turn: `localhost` may resolve to `::1` first while the collector
+/// listens on IPv4 only.
+fn connect(target: &Target) -> Result<TcpStream, String> {
+    let mut last = "no address".to_string();
+    for address in (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+    {
+        match TcpStream::connect_timeout(&address, TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]

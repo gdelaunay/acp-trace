@@ -2,6 +2,7 @@
 name = "acp-trace"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "ACP extension (read level): traces sessions, turns, tool calls and permissions, to JSONL and OTLP"
 license = "MIT"
 repository = "https://github.com/gdelaunay/acp-trace"

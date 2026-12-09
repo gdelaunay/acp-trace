@@ -89,6 +89,10 @@ pub struct Tracer {
     requests: HashMap<String, Request>,
     permissions: HashMap<String, Permission>,
     sessions: HashMap<String, Session>,
+    /// Sessions being replayed by `session/load` or `session/resume`: past work, not traced.
+    replaying: HashSet<String>,
+    /// Sessions ended by `session/close`: late updates do not reopen them.
+    closed: HashSet<String>,
 }
 
 const TRACKED: [&str; 9] = [
@@ -149,8 +153,15 @@ impl Tracer {
             return;
         }
         let session_id = params["sessionId"].as_str().map(String::from);
+        if matches!(method, "session/load" | "session/resume")
+            && let Some(sid) = &session_id
+        {
+            self.closed.remove(sid);
+            self.replaying.insert(sid.clone());
+        }
         if method == "session/prompt"
             && let Some(sid) = &session_id
+            && !self.closed.contains(sid)
         {
             let session = self.session(sid, time);
             if session.turn.is_none() {
@@ -172,6 +183,9 @@ impl Tracer {
         let result = &message["result"];
         let failed = message.get("error").is_some();
         let sid = request.session_id.as_deref();
+        if let (Some(sid), "session/load" | "session/resume") = (sid, request.method.as_str()) {
+            self.replaying.remove(sid);
+        }
         match request.method.as_str() {
             "initialize" => {
                 self.version = result["protocolVersion"].as_i64();
@@ -242,6 +256,7 @@ impl Tracer {
             "session/close" if !failed => {
                 if let Some(sid) = sid {
                     self.end_session(sid, time, out);
+                    self.closed.insert(sid.into());
                 }
             }
             _ => {}
@@ -315,6 +330,9 @@ impl Tracer {
         let (Some(sid), update) = (params["sessionId"].as_str(), &params["update"]) else {
             return;
         };
+        if self.replaying.contains(sid) || self.closed.contains(sid) {
+            return;
+        }
         let service = self.service();
         let session = self.session(sid, time);
         match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -479,6 +497,7 @@ fn start_turn(session: &mut Session, time: u64) {
     });
 }
 
+/// Ends the turn, and the tool calls it left open (a cancelled turn may never complete them).
 fn end_turn(
     session: &mut Session,
     service: &str,
@@ -486,8 +505,30 @@ fn end_turn(
     stop: Option<&str>,
     usage: &Value,
     failed: bool,
-) -> Option<Span> {
-    let mut turn = session.turn.take()?.open;
+) -> Vec<Span> {
+    let Some(turn) = session.turn.take() else {
+        return vec![];
+    };
+    let mut turn = turn.open;
+    let left: Vec<String> = session
+        .tools
+        .iter()
+        .filter(|(_, t)| t.parent_id.as_deref() == Some(&turn.span_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut out = vec![];
+    for id in left {
+        let mut tool = session.tools.remove(&id).unwrap();
+        session.ended_tools.insert(id);
+        tool.set("acp.incomplete", true);
+        out.push(close(
+            tool,
+            service,
+            &session.trace_id,
+            "acp.tool_call",
+            time,
+        ));
+    }
     if let Some(stop) = stop {
         turn.set("acp.stop_reason", stop);
     }
@@ -497,7 +538,8 @@ fn end_turn(
         }
     }
     turn.error = failed;
-    Some(close(turn, service, &session.trace_id, "acp.turn", time))
+    out.push(close(turn, service, &session.trace_id, "acp.turn", time));
+    out
 }
 
 fn close(open: Open, service: &str, trace_id: &str, name: &'static str, end: u64) -> Span {

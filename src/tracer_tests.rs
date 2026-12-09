@@ -347,3 +347,57 @@ fn model_changes_follow_set_model_and_set_config_option() {
     .finish();
     assert_eq!(run.one("acp.session").attributes["acp.model"], "sonnet");
 }
+
+#[test]
+fn a_replay_is_past_work_and_traces_nothing() {
+    let mut run = Run::new();
+    run.client(request(1, "session/load", json!({ "sessionId": "s1", "cwd": "/" })))
+        .update("s1", json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "hi" } }))
+        .update("s1", json!({ "sessionUpdate": "tool_call", "toolCallId": "old", "status": "completed" }))
+        .update("s1", json!({ "sessionUpdate": "state_update", "state": "idle" }))
+        .agent(response(1, json!({})))
+        .update("s1", json!({ "sessionUpdate": "tool_call", "toolCallId": "new", "status": "pending" }))
+        .update("s1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "new", "status": "completed" }))
+        .finish();
+    assert_eq!(run.named("acp.tool_call").len(), 1, "only the live one");
+    let session = run.one("acp.session");
+    assert_eq!(session.attributes["acp.session.origin"], "load");
+    assert_eq!(ms(session), 7, "from the load request");
+}
+
+#[test]
+fn the_end_of_a_turn_ends_its_tool_calls() {
+    let mut run = Run::new();
+    run.client(request(
+        1,
+        "session/prompt",
+        json!({ "sessionId": "s1", "prompt": [] }),
+    ))
+    .update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": "in_progress" }),
+    )
+    .agent(response(1, json!({ "stopReason": "cancelled" })))
+    .update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }),
+    ); // too late
+    let tool = run.one("acp.tool_call");
+    assert_eq!(tool.attributes["acp.incomplete"], true);
+    assert_eq!(tool.end, run.one("acp.turn").end, "within its turn");
+}
+
+#[test]
+fn updates_after_close_do_not_reopen_the_session() {
+    let mut run = Run::new();
+    run.client(request(1, "session/new", json!({ "cwd": "/" })))
+        .agent(response(1, json!({ "sessionId": "s1" })))
+        .client(request(2, "session/close", json!({ "sessionId": "s1" })))
+        .agent(response(2, json!({})))
+        .update(
+            "s1",
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 }),
+        )
+        .finish();
+    assert_eq!(run.named("acp.session").len(), 1);
+}

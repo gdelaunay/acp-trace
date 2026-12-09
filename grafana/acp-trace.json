@@ -76,7 +76,8 @@
           }
         },
         "overrides": []
-      }
+      },
+      "transformations": []
     },
     {
       "id": 2,
@@ -126,7 +127,8 @@
           }
         },
         "overrides": []
-      }
+      },
+      "transformations": []
     },
     {
       "id": 3,
@@ -176,7 +178,8 @@
           }
         },
         "overrides": []
-      }
+      },
+      "transformations": []
     },
     {
       "id": 4,
@@ -226,7 +229,8 @@
           }
         },
         "overrides": []
-      }
+      },
+      "transformations": []
     },
     {
       "id": 5,
@@ -250,16 +254,16 @@
             "uid": "${datasource}"
           },
           "queryType": "traceql",
-          "query": "{name=\"acp.session\"} | sum_over_time(span.acp.cost.amount)",
+          "query": "{name=\"acp.session\"} | max_over_time(span.acp.cost.amount) by (span.acp.session.id)",
           "metricsQueryType": "instant",
           "limit": 50
         }
       ],
-      "description": "Session cost as last reported by the agent (usage_update), summed over sessions.",
+      "description": "Agents report a cumulative cost per session: the latest of each session, summed. A session continued over several connections counts once.",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "sum"
           ],
           "values": false
         },
@@ -278,7 +282,18 @@
           "decimals": 2
         },
         "overrides": []
-      }
+      },
+      "transformations": [
+        {
+          "id": "reduce",
+          "options": {
+            "mode": "seriesToRows",
+            "reducers": [
+              "max"
+            ]
+          }
+        }
+      ]
     },
     {
       "id": 6,
@@ -329,7 +344,8 @@
           "decimals": 1
         },
         "overrides": []
-      }
+      },
+      "transformations": []
     },
     {
       "id": 7,
