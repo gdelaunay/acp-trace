@@ -35,7 +35,6 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          rustup component add clippy rustfmt
       - name: Gate — tag == Cargo.toml version
         run: |
           ver="${GITHUB_REF_NAME#v}"
@@ -44,8 +43,7 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME ≠ Cargo.toml ($cargo_ver) — bump the version before tagging."
             exit 1
           fi
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      # fmt and clippy run in CI on main: a new stable lint must not block a release.
       - run: cargo test --locked
 
   build:
@@ -55,7 +53,8 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            # Static binary: no dependency on the build machine's glibc.
+            target: x86_64-unknown-linux-musl
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}

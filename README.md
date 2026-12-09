@@ -44,7 +44,7 @@ docker run --rm -p 3000:3000 -p 4318:4318 grafana/otel-lgtm
 cargo install --git https://github.com/gdelaunay/acp-trace   # ~/.cargo/bin/acp-trace
 ```
 
-Prebuilt Linux and Windows archives are attached to each `v*` release.
+Prebuilt archives are attached to each `v*` release: Linux (static, musl) and Windows.
 
 From a clone: `cargo build --release` (`target/release/acp-trace`), `cargo test`. Rust 1.88 or later.
 

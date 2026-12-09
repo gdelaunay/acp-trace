@@ -4,7 +4,7 @@
 // GITHUB_REPOSITORY, GITHUB_REF_NAME, GITHUB_TOKEN); server_url tells them
 // apart.
 //
-//   node scripts/release.mjs --target x86_64-unknown-linux-gnu
+//   node scripts/release.mjs --target x86_64-unknown-linux-musl
 //
 // Archive: dist/acp-trace-<version>-<target>.zip, with the binary, the
 // manifest, the READMEs and the license. Idempotent: the release is created
