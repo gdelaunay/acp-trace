@@ -1,0 +1,5 @@
+{
+  "$schema": "https://raw.githubusercontent.com/gdelaunay/acp-extensions/main/acp-extension.schema.json",
+  "id": "fr.gdelaunay.acp-trace",
+  "level": "read"
+}
