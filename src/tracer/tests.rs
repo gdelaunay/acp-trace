@@ -115,7 +115,6 @@ fn v1_turn_with_a_tool_call_and_a_permission() {
     assert_eq!(turn.attributes["acp.stop_reason"], "end_turn");
     assert_eq!(turn.attributes["acp.usage.inputTokens"], 10);
     assert_eq!(turn.attributes["acp.turn.first_text_ms"], 1.0);
-    assert_eq!(turn.events.len(), 1, "first text only");
 
     assert_eq!(tool.parent_id.as_ref(), Some(&turn.span_id));
     assert_eq!(tool.attributes["acp.tool.kind"], "edit");
@@ -183,14 +182,7 @@ fn v2_permission_subject_and_cancelled_outcome() {
     assert_eq!(permission.attributes["acp.permission.outcome"], "cancelled");
     assert_eq!(
         permission.parent_id.as_ref(),
-        Some(
-            &run.tracer.sessions["s1"]
-                .turn
-                .as_ref()
-                .unwrap()
-                .open
-                .span_id
-        )
+        Some(&run.tracer.sessions["s1"].turn.as_ref().unwrap().span_id)
     );
 }
 
@@ -332,7 +324,7 @@ fn model_changes_follow_set_model_and_set_config_option() {
         ))
         .agent(response(2, json!({})));
     assert_eq!(
-        run.tracer.sessions["s1"].open.attributes["acp.model"],
+        run.tracer.sessions["s1"].span.attributes["acp.model"],
         "haiku"
     );
     run.client(request(
@@ -388,7 +380,7 @@ fn the_end_of_a_turn_ends_its_tool_calls() {
 }
 
 #[test]
-fn updates_after_close_do_not_reopen_the_session() {
+fn late_messages_do_not_reopen_a_closed_session() {
     let mut run = Run::new();
     run.client(request(1, "session/new", json!({ "cwd": "/" })))
         .agent(response(1, json!({ "sessionId": "s1" })))
@@ -398,6 +390,16 @@ fn updates_after_close_do_not_reopen_the_session() {
             "s1",
             json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 }),
         )
+        .agent(request(
+            3,
+            "session/request_permission",
+            json!({ "sessionId": "s1", "toolCall": { "toolCallId": "t1" }, "options": [] }),
+        ))
+        .client(response(
+            3,
+            json!({ "outcome": { "outcome": "cancelled" } }),
+        ))
         .finish();
     assert_eq!(run.named("acp.session").len(), 1);
+    assert!(run.named("acp.permission").is_empty());
 }

@@ -17,23 +17,21 @@ pub enum Port {
 }
 
 /// A span not ended yet.
-struct Open {
+struct OpenSpan {
     span_id: String,
     parent_id: Option<String>,
     start: u64,
     attributes: Map<String, Value>,
-    events: Vec<(&'static str, u64)>,
     error: bool,
 }
 
-impl Open {
+impl OpenSpan {
     fn new(parent_id: Option<&str>, start: u64) -> Self {
-        Open {
+        OpenSpan {
             span_id: random_id(8),
             parent_id: parent_id.map(String::from),
             start,
             attributes: Map::new(),
-            events: vec![],
             error: false,
         }
     }
@@ -43,25 +41,115 @@ impl Open {
     }
 }
 
-struct Turn {
-    open: Open,
-    first_text: bool,
-}
-
+/// One trace: the session span and what is open under it.
 struct Session {
     trace_id: String,
-    open: Open,
-    turn: Option<Turn>,
-    tools: HashMap<String, Open>,
+    span: OpenSpan,
+    turn: Option<OpenSpan>,
+    tools: HashMap<String, OpenSpan>,
     ended_tools: HashSet<String>,
 }
 
 impl Session {
+    fn new(id: &str, start: u64) -> Self {
+        let mut span = OpenSpan::new(None, start);
+        span.set("acp.session.id", id);
+        Session {
+            trace_id: random_id(16),
+            span,
+            turn: None,
+            tools: HashMap::new(),
+            ended_tools: HashSet::new(),
+        }
+    }
+
     /// The span new children go under: the turn in progress, else the session.
     fn current_span(&self) -> &str {
-        self.turn
-            .as_ref()
-            .map_or(&self.open.span_id, |t| &t.open.span_id)
+        self.turn.as_ref().unwrap_or(&self.span).span_id.as_str()
+    }
+
+    /// A span of this trace, ended.
+    fn close(&self, span: OpenSpan, name: &'static str, end: u64) -> Span {
+        finished(&self.trace_id, span, name, end)
+    }
+
+    fn start_turn(&mut self, time: u64) {
+        self.turn = Some(OpenSpan::new(Some(&self.span.span_id), time));
+    }
+
+    /// Ends the turn, and the tool calls it left open (a cancelled turn may never complete them).
+    fn end_turn(
+        &mut self,
+        time: u64,
+        stop: Option<&str>,
+        usage: &Value,
+        failed: bool,
+    ) -> Vec<Span> {
+        let Some(mut turn) = self.turn.take() else {
+            return vec![];
+        };
+        let left: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, t)| t.parent_id.as_deref() == Some(&turn.span_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out: Vec<Span> = left
+            .into_iter()
+            .map(|id| self.end_tool(&id, None, time))
+            .collect();
+        if let Some(stop) = stop {
+            turn.set("acp.stop_reason", stop);
+        }
+        for (key, value) in usage.as_object().into_iter().flatten() {
+            if value.is_number() {
+                turn.set(&format!("acp.usage.{key}"), value.clone());
+            }
+        }
+        turn.error = failed;
+        out.push(self.close(turn, "acp.turn", time));
+        out
+    }
+
+    /// Ends an open tool call: with its final status, or incomplete.
+    fn end_tool(&mut self, id: &str, status: Option<&str>, time: u64) -> Span {
+        let mut tool = self.tools.remove(id).expect("an open tool call");
+        self.ended_tools.insert(id.into());
+        match status {
+            Some(status) => {
+                tool.set("acp.tool.status", status);
+                tool.error = status == "failed";
+            }
+            None => tool.set("acp.incomplete", true),
+        }
+        self.close(tool, "acp.tool_call", time)
+    }
+
+    /// The session ends: what is still open ends with it, incomplete.
+    fn end(mut self, time: u64) -> Vec<Span> {
+        let ids: Vec<String> = self.tools.keys().cloned().collect();
+        let mut out: Vec<Span> = ids.iter().map(|id| self.end_tool(id, None, time)).collect();
+        if let Some(mut turn) = self.turn.take() {
+            turn.set("acp.incomplete", true);
+            out.push(self.close(turn, "acp.turn", time));
+        }
+        out.push(finished(&self.trace_id, self.span, "acp.session", time));
+        out
+    }
+}
+
+/// An ended span. The tracer fills in the service.
+fn finished(trace_id: &str, span: OpenSpan, name: &'static str, end: u64) -> Span {
+    Span {
+        service: String::new(),
+        trace_id: trace_id.into(),
+        span_id: span.span_id,
+        parent_id: span.parent_id,
+        name,
+        start: span.start,
+        end,
+        attributes: span.attributes,
+        error: span.error,
     }
 }
 
@@ -77,7 +165,7 @@ struct Request {
 /// An agent's permission request, until the client's (or an `act` extension's) answer.
 struct Permission {
     session_id: String,
-    open: Open,
+    span: OpenSpan,
     /// optionId -> kind (`allow_once`, `reject_always`…).
     options: HashMap<String, String>,
 }
@@ -89,9 +177,10 @@ pub struct Tracer {
     requests: HashMap<String, Request>,
     permissions: HashMap<String, Permission>,
     sessions: HashMap<String, Session>,
-    /// Sessions being replayed by `session/load` or `session/resume`: past work, not traced.
+    /// Sessions under `session/load` or `session/resume` until the response: what they replay
+    /// is past work, not traced.
     replaying: HashSet<String>,
-    /// Sessions ended by `session/close`: late updates do not reopen them.
+    /// Sessions ended by `session/close`: late messages do not reopen them.
     closed: HashSet<String>,
 }
 
@@ -129,13 +218,13 @@ impl Tracer {
             }
             (Port::Client, None, Some(id)) => {
                 if let Some(permission) = self.permissions.remove(&id) {
-                    out.push(self.permission_answer(permission, message, time));
+                    out.extend(self.permission_answer(permission, message, time));
                 }
             }
             (Port::Agent, Some("session/update"), None) => self.update(params, time, &mut out),
             _ => {}
         }
-        out
+        self.stamp(out)
     }
 
     /// The connection is over: everything still open ends now.
@@ -145,7 +234,16 @@ impl Tracer {
         for id in ids {
             self.end_session(&id, time, &mut out);
         }
-        out
+        self.stamp(out)
+    }
+
+    /// The service of every span: the agent, as it names itself in `initialize`.
+    fn stamp(&self, mut spans: Vec<Span>) -> Vec<Span> {
+        let service = self.agent.as_deref().unwrap_or("acp-agent");
+        for span in &mut spans {
+            span.service = service.into();
+        }
+        spans
     }
 
     fn client_request(&mut self, method: &str, id: String, params: &Value, time: u64) {
@@ -153,40 +251,41 @@ impl Tracer {
             return;
         }
         let session_id = params["sessionId"].as_str().map(String::from);
-        if matches!(method, "session/load" | "session/resume")
-            && let Some(sid) = &session_id
-        {
-            self.closed.remove(sid);
-            self.replaying.insert(sid.clone());
-        }
-        if method == "session/prompt"
-            && let Some(sid) = &session_id
-            && !self.closed.contains(sid)
-        {
-            let session = self.session(sid, time);
-            if session.turn.is_none() {
-                start_turn(session, time);
+        if let Some(sid) = &session_id {
+            match method {
+                "session/load" | "session/resume" => {
+                    self.closed.remove(sid);
+                    self.replaying.insert(sid.clone());
+                }
+                "session/prompt" => {
+                    if let Some(session) = self.live_session(sid, time)
+                        && session.turn.is_none()
+                    {
+                        session.start_turn(time);
+                    }
+                }
+                _ => {}
             }
         }
-        self.requests.insert(
-            id,
-            Request {
-                method: method.into(),
-                session_id,
-                model: params["modelId"].as_str().map(String::from),
-                time,
-            },
-        );
+        let model = params["modelId"].as_str().map(String::from);
+        let request = Request {
+            method: method.into(),
+            session_id,
+            model,
+            time,
+        };
+        self.requests.insert(id, request);
     }
 
     fn response(&mut self, request: Request, message: &Value, time: u64, out: &mut Vec<Span>) {
         let result = &message["result"];
         let failed = message.get("error").is_some();
         let sid = request.session_id.as_deref();
-        if let (Some(sid), "session/load" | "session/resume") = (sid, request.method.as_str()) {
+        let method = request.method.as_str();
+        if let (Some(sid), "session/load" | "session/resume") = (sid, method) {
             self.replaying.remove(sid);
         }
-        match request.method.as_str() {
+        match method {
             "initialize" => {
                 self.version = result["protocolVersion"].as_i64();
                 self.agent = result["agentInfo"]["name"]
@@ -194,63 +293,45 @@ impl Tracer {
                     .or(result["info"]["name"].as_str())
                     .map(String::from);
             }
-            "session/new" | "session/fork" | "session/load" | "session/resume" => {
-                let created = matches!(request.method.as_str(), "session/new" | "session/fork");
-                let Some(id) = (if created {
-                    result["sessionId"].as_str()
-                } else {
-                    sid
-                }) else {
-                    return;
+            "session/new" | "session/fork" | "session/load" | "session/resume" if !failed => {
+                let id = match method {
+                    "session/new" | "session/fork" => result["sessionId"].as_str(),
+                    _ => sid,
                 };
-                if failed {
-                    return;
-                }
+                let Some(id) = id else { return };
                 let version = self.version;
                 let session = self.session(id, request.time);
-                let origin = request.method.trim_start_matches("session/");
+                let origin = method.trim_start_matches("session/");
                 session
-                    .open
+                    .span
                     .attributes
                     .entry("acp.session.origin")
                     .or_insert(json!(origin));
-                if request.method == "session/fork"
-                    && let Some(source) = sid
-                {
-                    session.open.set("acp.session.forked_from", source);
+                if let (Some(source), "session/fork") = (sid, method) {
+                    session.span.set("acp.session.forked_from", source);
                 }
                 if let Some(version) = version {
-                    session.open.set("acp.protocol.version", version);
+                    session.span.set("acp.protocol.version", version);
                 }
                 if let Some(model) = model_of(result) {
-                    session.open.set("acp.model", model);
+                    session.span.set("acp.model", model);
                 }
             }
             "session/prompt" => {
                 // v1: the response ends the turn. v2: an ack, without a stop reason.
                 let stop = result["stopReason"].as_str();
                 if (stop.is_some() || failed)
-                    && let Some(sid) = sid
+                    && let Some(session) = sid.and_then(|sid| self.sessions.get_mut(sid))
                 {
-                    let service = self.service();
-                    if let Some(session) = self.sessions.get_mut(sid) {
-                        out.extend(end_turn(
-                            session,
-                            &service,
-                            time,
-                            stop,
-                            &result["usage"],
-                            failed,
-                        ));
-                    }
+                    out.extend(session.end_turn(time, stop, &result["usage"], failed));
                 }
             }
             "session/set_model" | "session/set_config_option" if !failed => {
                 let model = model_of(result).map(String::from).or(request.model);
-                if let (Some(sid), Some(model)) = (sid, model)
-                    && let Some(session) = self.sessions.get_mut(sid)
+                if let (Some(model), Some(session)) =
+                    (model, sid.and_then(|sid| self.sessions.get_mut(sid)))
                 {
-                    session.open.set("acp.model", model);
+                    session.span.set("acp.model", model);
                 }
             }
             "session/close" if !failed => {
@@ -273,41 +354,41 @@ impl Tracer {
             &params["subject"]["toolCall"]
         };
         let tool_id = tool_call["toolCallId"].as_str();
-        let session = self.session(sid, time);
+        let Some(session) = self.live_session(sid, time) else {
+            return;
+        };
         let parent = tool_id
             .and_then(|t| session.tools.get(t))
             .map_or(session.current_span(), |t| &t.span_id);
-        let open = Open::new(Some(parent), time);
+        let span = OpenSpan::new(Some(parent), time);
         let options = params["options"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|o| {
-                Some((
-                    o["optionId"].as_str()?.to_string(),
-                    o["kind"].as_str()?.to_string(),
-                ))
-            })
+            .filter_map(|o| Some((o["optionId"].as_str()?.into(), o["kind"].as_str()?.into())))
             .collect();
-        self.permissions.insert(
-            id,
-            Permission {
-                session_id: sid.into(),
-                open,
-                options,
-            },
-        );
+        let permission = Permission {
+            session_id: sid.into(),
+            span,
+            options,
+        };
+        self.permissions.insert(id, permission);
     }
 
-    fn permission_answer(&mut self, permission: Permission, message: &Value, time: u64) -> Span {
+    fn permission_answer(
+        &self,
+        permission: Permission,
+        message: &Value,
+        time: u64,
+    ) -> Option<Span> {
         let Permission {
             session_id,
-            mut open,
+            mut span,
             options,
         } = permission;
         let outcome = &message["result"]["outcome"];
         let label = if message.get("error").is_some() {
-            open.error = true;
+            span.error = true;
             "error".to_string()
         } else if outcome["outcome"] == "selected" {
             let option = outcome["optionId"].as_str().unwrap_or_default();
@@ -318,32 +399,28 @@ impl Tracer {
         } else {
             outcome["outcome"].as_str().unwrap_or("unknown").to_string()
         };
-        open.set("acp.permission.outcome", label);
-        let trace_id = self
-            .sessions
-            .get(&session_id)
-            .map_or_else(|| random_id(16), |s| s.trace_id.clone());
-        close(open, &self.service(), &trace_id, "acp.permission", time)
+        span.set("acp.permission.outcome", label);
+        Some(
+            self.sessions
+                .get(&session_id)?
+                .close(span, "acp.permission", time),
+        )
     }
 
     fn update(&mut self, params: &Value, time: u64, out: &mut Vec<Span>) {
         let (Some(sid), update) = (params["sessionId"].as_str(), &params["update"]) else {
             return;
         };
-        if self.replaying.contains(sid) || self.closed.contains(sid) {
+        let Some(session) = self.live_session(sid, time) else {
             return;
-        }
-        let service = self.service();
-        let session = self.session(sid, time);
+        };
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" | "agent_message" => {
-                if let Some(turn) = session.turn.as_mut().filter(|t| !t.first_text) {
-                    turn.first_text = true;
-                    turn.open.events.push(("first_text", time));
-                    turn.open.set(
-                        "acp.turn.first_text_ms",
-                        time.saturating_sub(turn.open.start) as f64 / 1e6,
-                    );
+                if let Some(turn) = session.turn.as_mut()
+                    && !turn.attributes.contains_key("acp.turn.first_text_ms")
+                {
+                    let delay = time.saturating_sub(turn.start) as f64 / 1e6;
+                    turn.set("acp.turn.first_text_ms", delay);
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -354,64 +431,53 @@ impl Tracer {
                     return;
                 }
                 if !session.tools.contains_key(id) {
-                    let tool = Open::new(Some(session.current_span()), time);
+                    let tool = OpenSpan::new(Some(session.current_span()), time);
                     session.tools.insert(id.into(), tool);
                 }
-                let tool = session.tools.get_mut(id).unwrap();
                 if let Some(kind) = update["kind"].as_str() {
-                    tool.set("acp.tool.kind", kind);
+                    session
+                        .tools
+                        .get_mut(id)
+                        .unwrap()
+                        .set("acp.tool.kind", kind);
                 }
                 if let Some(status @ ("completed" | "failed")) = update["status"].as_str() {
-                    let mut tool = session.tools.remove(id).unwrap();
-                    session.ended_tools.insert(id.into());
-                    tool.set("acp.tool.status", status);
-                    tool.error = status == "failed";
-                    out.push(close(
-                        tool,
-                        &service,
-                        &session.trace_id,
-                        "acp.tool_call",
-                        time,
-                    ));
+                    out.push(session.end_tool(id, Some(status), time));
                 }
             }
             "state_update" => match update["state"].as_str() {
                 Some("running" | "requires_action") if session.turn.is_none() => {
-                    start_turn(session, time)
+                    session.start_turn(time)
                 }
-                Some("idle") => out.extend(end_turn(
-                    session,
-                    &service,
-                    time,
-                    update["stopReason"].as_str(),
-                    &update["usage"],
-                    false,
-                )),
+                Some("idle") => {
+                    let stop = update["stopReason"].as_str();
+                    out.extend(session.end_turn(time, stop, &update["usage"], false));
+                }
                 _ => {}
             },
             "usage_update" => {
                 for (key, attribute) in [("used", "acp.context.used"), ("size", "acp.context.size")]
                 {
                     if let Some(n) = update[key].as_u64() {
-                        session.open.set(attribute, n);
+                        session.span.set(attribute, n);
                     }
                 }
-                if let (Some(amount), Some(currency)) = (
-                    update["cost"]["amount"].as_f64(),
-                    update["cost"]["currency"].as_str(),
-                ) {
-                    session.open.set("acp.cost.amount", amount);
-                    session.open.set("acp.cost.currency", currency);
+                let cost = &update["cost"];
+                if let (Some(amount), Some(currency)) =
+                    (cost["amount"].as_f64(), cost["currency"].as_str())
+                {
+                    session.span.set("acp.cost.amount", amount);
+                    session.span.set("acp.cost.currency", currency);
                 }
             }
             "current_model_update" => {
                 if let Some(model) = update["currentModelId"].as_str() {
-                    session.open.set("acp.model", model);
+                    session.span.set("acp.model", model);
                 }
             }
             "config_option_update" => {
                 if let Some(model) = model_of(update) {
-                    session.open.set("acp.model", model);
+                    session.span.set("acp.model", model);
                 }
             }
             _ => {}
@@ -420,140 +486,35 @@ impl Tracer {
 
     /// A session, opened on first sight if the tap missed its start.
     fn session(&mut self, id: &str, time: u64) -> &mut Session {
-        self.sessions.entry(id.to_string()).or_insert_with(|| {
-            let mut open = Open::new(None, time);
-            open.set("acp.session.id", id);
-            Session {
-                trace_id: random_id(16),
-                open,
-                turn: None,
-                tools: HashMap::new(),
-                ended_tools: HashSet::new(),
-            }
-        })
+        self.sessions
+            .entry(id.to_string())
+            .or_insert_with(|| Session::new(id, time))
+    }
+
+    /// A session doing live work: not replaying, not closed.
+    fn live_session(&mut self, id: &str, time: u64) -> Option<&mut Session> {
+        if self.replaying.contains(id) || self.closed.contains(id) {
+            return None;
+        }
+        Some(self.session(id, time))
     }
 
     fn end_session(&mut self, id: &str, time: u64, out: &mut Vec<Span>) {
-        let Some(mut session) = self.sessions.remove(id) else {
+        let Some(session) = self.sessions.remove(id) else {
             return;
         };
-        let service = self.service();
         let held: Vec<String> = self
             .permissions
             .iter()
             .filter(|(_, p)| p.session_id == id)
-            .map(|(k, _)| k.clone())
+            .map(|(key, _)| key.clone())
             .collect();
         for key in held {
-            let mut permission = self.permissions.remove(&key).unwrap();
-            permission.open.set("acp.incomplete", true);
-            out.push(close(
-                permission.open,
-                &service,
-                &session.trace_id,
-                "acp.permission",
-                time,
-            ));
+            let mut span = self.permissions.remove(&key).unwrap().span;
+            span.set("acp.incomplete", true);
+            out.push(session.close(span, "acp.permission", time));
         }
-        for (_, mut tool) in session.tools.drain() {
-            tool.set("acp.incomplete", true);
-            out.push(close(
-                tool,
-                &service,
-                &session.trace_id,
-                "acp.tool_call",
-                time,
-            ));
-        }
-        if let Some(mut turn) = session.turn.take() {
-            turn.open.set("acp.incomplete", true);
-            out.push(close(
-                turn.open,
-                &service,
-                &session.trace_id,
-                "acp.turn",
-                time,
-            ));
-        }
-        out.push(close(
-            session.open,
-            &service,
-            &session.trace_id,
-            "acp.session",
-            time,
-        ));
-    }
-
-    fn service(&self) -> String {
-        self.agent.clone().unwrap_or_else(|| "acp-agent".into())
-    }
-}
-
-fn start_turn(session: &mut Session, time: u64) {
-    let open = Open::new(Some(&session.open.span_id), time);
-    session.turn = Some(Turn {
-        open,
-        first_text: false,
-    });
-}
-
-/// Ends the turn, and the tool calls it left open (a cancelled turn may never complete them).
-fn end_turn(
-    session: &mut Session,
-    service: &str,
-    time: u64,
-    stop: Option<&str>,
-    usage: &Value,
-    failed: bool,
-) -> Vec<Span> {
-    let Some(turn) = session.turn.take() else {
-        return vec![];
-    };
-    let mut turn = turn.open;
-    let left: Vec<String> = session
-        .tools
-        .iter()
-        .filter(|(_, t)| t.parent_id.as_deref() == Some(&turn.span_id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let mut out = vec![];
-    for id in left {
-        let mut tool = session.tools.remove(&id).unwrap();
-        session.ended_tools.insert(id);
-        tool.set("acp.incomplete", true);
-        out.push(close(
-            tool,
-            service,
-            &session.trace_id,
-            "acp.tool_call",
-            time,
-        ));
-    }
-    if let Some(stop) = stop {
-        turn.set("acp.stop_reason", stop);
-    }
-    for (key, value) in usage.as_object().into_iter().flatten() {
-        if value.is_number() {
-            turn.set(&format!("acp.usage.{key}"), value.clone());
-        }
-    }
-    turn.error = failed;
-    out.push(close(turn, service, &session.trace_id, "acp.turn", time));
-    out
-}
-
-fn close(open: Open, service: &str, trace_id: &str, name: &'static str, end: u64) -> Span {
-    Span {
-        service: service.into(),
-        trace_id: trace_id.into(),
-        span_id: open.span_id,
-        parent_id: open.parent_id,
-        name,
-        start: open.start,
-        end,
-        attributes: open.attributes,
-        events: open.events,
-        error: open.error,
+        out.extend(session.end(time));
     }
 }
 
@@ -569,5 +530,4 @@ fn model_of(source: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-#[path = "tracer_tests.rs"]
 mod tests;

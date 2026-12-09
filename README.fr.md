@@ -11,7 +11,7 @@ Une trace par session :
 | Span | De → à | Attributs |
 |---|---|---|
 | `acp.session` (racine) | `session/new`, `fork`, `load` ou `resume` → `session/close` ou fin de connexion | `acp.session.id`, `acp.session.origin`, `acp.session.forked_from`, `acp.protocol.version`, `acp.model`, `acp.context.used`/`size`, `acp.cost.amount`/`currency` |
-| `acp.turn` | `session/prompt` (ou `state_update` `running`) → fin du tour | `acp.stop_reason`, `acp.usage.*` (tokens, quand l'agent les donne), `acp.turn.first_text_ms` et un événement `first_text` |
+| `acp.turn` | `session/prompt` (ou `state_update` `running`) → fin du tour | `acp.stop_reason`, `acp.usage.*` (tokens, quand l'agent les donne), `acp.turn.first_text_ms` |
 | `acp.tool_call` | première apparition de l'appel d'outil → `completed` ou `failed` | `acp.tool.kind`, `acp.tool.status` |
 | `acp.permission` | `session/request_permission` → sa réponse | `acp.permission.outcome` (`allow_once`, `reject_always`…, `cancelled`) |
 
@@ -23,10 +23,10 @@ L'extension lit les fins de tour v1 et v2 (réponse à `session/prompt`, `state_
 
 | Variable | Défaut | Effet |
 |---|---|---|
-| `ACP_TRACE_DIR` | `~/.acp-trace` | Où vont les fichiers JSONL : un par connexion, un span par ligne |
+| `ACP_TRACE_DIR` | `~/.acp-trace` | Où vont les fichiers JSONL : un par connexion, un span par ligne. Ils ne sont jamais supprimés : à nettoyer au besoin |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | non définie | Exporte aussi vers cet endpoint OTLP/HTTP (`http://` seulement, sans adresse IPv6 littérale), sur `<endpoint>/v1/traces` |
 
-L'export tourne en arrière-plan avec une file bornée : un collector absent ou lent perd des spans, sans jamais ralentir le flux.
+L'export tourne en arrière-plan avec une file bornée : si le collector est absent ou lent, des spans sont perdus et le flux continue à son rythme.
 
 ## Tableau de bord Grafana
 
@@ -38,12 +38,13 @@ docker run --rm -p 3000:3000 -p 4318:4318 grafana/otel-lgtm
 # http://localhost:3000 (admin / admin), Dashboards > New > Import > grafana/acp-trace.json
 ```
 
-## Compilation
+## Installation
 
 ```bash
-cargo build --release   # target/release/acp-trace
-cargo test
+cargo install --git https://github.com/gdelaunay/acp-trace   # ~/.cargo/bin/acp-trace
 ```
+
+Depuis un clone : `cargo build --release` (`target/release/acp-trace`), `cargo test`. Rust 1.88 ou plus récent.
 
 Le client lance `acp-trace` avec `ACP_EXTENSION_AGENT_PORT` défini (spec §6.2). Manifeste : `acp-extension.json`.
 

@@ -1,7 +1,7 @@
 // OTLP/HTTP JSON export, without an SDK: batches of spans POSTed to `<endpoint>/v1/traces`, from
 // a background thread. Plain `http://` only, as local collectors take it. The queue is bounded:
-// a slow or absent collector loses spans, never stalls the reading of the flow.
-use std::io::{Read, Write};
+// when the collector is slow or absent, spans are dropped and the flow is read as usual.
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, channel, sync_channel};
@@ -136,15 +136,11 @@ pub fn body(spans: &[Span]) -> Value {
     json!({ "resourceSpans": resource_spans })
 }
 
-fn post(target: &Target, body: &Value) -> Result<(), String> {
+fn post(target: &Target, body: &Value) -> io::Result<()> {
     let body = body.to_string();
     let mut stream = connect(target)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(TIMEOUT))
-        .map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
     let request = format!(
         "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         target.path,
@@ -153,30 +149,25 @@ fn post(target: &Target, body: &Value) -> Result<(), String> {
         body.len(),
         body
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
+    stream.write_all(request.as_bytes())?;
     let mut status = [0u8; 12]; // "HTTP/1.1 200"
-    stream.read_exact(&mut status).map_err(|e| e.to_string())?;
-    let code = String::from_utf8_lossy(&status[9..12]).to_string();
+    stream.read_exact(&mut status)?;
+    let code = String::from_utf8_lossy(&status[9..12]);
     if code.starts_with('2') {
         Ok(())
     } else {
-        Err(format!("HTTP {code}"))
+        Err(io::Error::other(format!("HTTP {code}")))
     }
 }
 
 /// Each resolved address in turn: `localhost` may resolve to `::1` first while the collector
 /// listens on IPv4 only.
-fn connect(target: &Target) -> Result<TcpStream, String> {
-    let mut last = "no address".to_string();
-    for address in (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-    {
+fn connect(target: &Target) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+    for address in (target.host.as_str(), target.port).to_socket_addrs()? {
         match TcpStream::connect_timeout(&address, TIMEOUT) {
             Ok(stream) => return Ok(stream),
-            Err(error) => last = error.to_string(),
+            Err(error) => last = error,
         }
     }
     Err(last)
@@ -204,7 +195,6 @@ mod tests {
                 ("acp.model".into(), json!("sonnet")),
                 ("acp.usage.inputTokens".into(), json!(10)),
             ]),
-            events: vec![],
             error: false,
         }
     }

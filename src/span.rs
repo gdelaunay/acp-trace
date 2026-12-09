@@ -18,7 +18,6 @@ pub struct Span {
     pub start: u64,
     pub end: u64,
     pub attributes: Map<String, Value>,
-    pub events: Vec<(&'static str, u64)>,
     pub error: bool,
 }
 
@@ -33,7 +32,6 @@ impl Span {
             "startTimeUnixNano": self.start.to_string(),
             "durationMs": self.end.saturating_sub(self.start) as f64 / 1e6,
             "attributes": self.attributes,
-            "events": self.events.iter().map(|(name, t)| json!({ "name": name, "timeUnixNano": t.to_string() })).collect::<Vec<_>>(),
             "error": self.error,
         })
     }
@@ -47,7 +45,6 @@ impl Span {
             "startTimeUnixNano": self.start.to_string(),
             "endTimeUnixNano": self.end.to_string(),
             "attributes": key_values(&self.attributes),
-            "events": self.events.iter().map(|(name, t)| json!({ "name": name, "timeUnixNano": t.to_string() })).collect::<Vec<_>>(),
             "status": { "code": if self.error { 2 } else { 0 } },
         });
         if let Some(parent) = &self.parent_id {

@@ -113,8 +113,8 @@ fn trace_dir() -> PathBuf {
     PathBuf::from(home).join(".acp-trace")
 }
 
-/// One file per connection, created with its first span. Best effort: an I/O error loses the
-/// file, never the flow.
+/// One file per connection, created with its first span. Best effort: after an I/O error, spans
+/// are no longer written to a file.
 struct Jsonl {
     dir: PathBuf,
     file: Option<BufWriter<File>>,
