@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/gdelaunay/acp-extensions/main/acp-extension.schema.json",
   "id": "fr.gdelaunay.acp-trace",
   "level": "read",
-  "name": "ACP Trace",
+  "name": "Trace",
   "description": "Traces sessions, turns, tool calls and permissions, to JSONL and OTLP",
   "version": "0.1.1"
 }
